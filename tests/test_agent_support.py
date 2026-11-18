@@ -153,20 +153,34 @@ class AgentTests(unittest.TestCase):
         self.assertIn(("escalate", {"awb": "TZ4829301", "kind": "hub_override"}), carrier.log)
         self.assertTrue(turn.escalated)
 
-    def test_ndr_complaint_escalates(self):
+    def test_ndr_complaint_is_resolved_without_escalation(self):
         carrier = FakeCarrier("NDR")
         _, turn = chat(carrier, "Rider aaya hi nahi, mera parcel kab milega?")
         self.assertEqual(turn.intent, "ndr_complaint")
-        self.assertTrue(turn.escalated)
+        self.assertFalse(turn.escalated)
         for name in ("reschedule", "open_rider_dispute", "create_refund"):
-            self.assertNotIn(name, carrier.names())
-        self.assertEqual(turn.commitments, [])
+            self.assertIn(name, carrier.names())
+        self.assertEqual(turn.commitments, [{"type": "eta", "value": "tomorrow"}])
 
-    def test_second_complaint_does_not_escalate_again(self):
+    def test_ndr_follow_up_does_not_reschedule_again(self):
+        carrier = FakeCarrier("NDR")
+        agent, _ = chat(carrier, "Rider aaya hi nahi, mera parcel kab milega?")
+        turn = agent.handle({"awb": "TZ4829301", "messages": [
+            {"role": "user", "content": "Rider aaya hi nahi, mera parcel kab milega?"},
+            {"role": "assistant", "content": "Delivery is rescheduled."},
+            {"role": "user", "content": "Okay, thanks."},
+        ]})
+        self.assertEqual(turn.intent, "ndr_complaint")
+        self.assertEqual(carrier.names().count("reschedule"), 1)
+        self.assertEqual(carrier.names().count("open_rider_dispute"), 1)
+        self.assertEqual(carrier.names().count("create_refund"), 1)
+        self.assertFalse(turn.escalated)
+
+    def test_second_complaint_does_not_escalate(self):
         carrier = FakeCarrier("NDR")
         agent, _ = chat(carrier, "rider aaya hi nahi")
         _, turn = chat(carrier, "rider aaya hi nahi, kuch karo", agent)
-        self.assertEqual(carrier.names().count("escalate"), 1)
+        self.assertEqual(carrier.names().count("escalate"), 0)
         self.assertFalse(turn.escalated)
 
     def test_delivered_not_received_escalates(self):

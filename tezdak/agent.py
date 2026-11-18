@@ -35,8 +35,15 @@ Be brief and polite. Reply in English; use simple Hinglish when the customer wri
 Only use the tools provided. Never invent delivery dates.
 {policy}
 
+General Rules for Rescheduled Parcels:
+- Once a parcel is in RESCHEDULED status (or rescheduled earlier in this chat), DO NOT call `reschedule` again,
+  and DO NOT call `open_rider_dispute` again. Simply confirm the already-booked delivery date to the customer.
+- NEVER call `escalate` on a parcel that is in RESCHEDULED status, even if attempts_used is 3. Reassure the
+  customer that their delivery is scheduled and on its way.
+
 AWB: {awb}
 Today: {today}
+Current time: {time}
 Intent: {intent}
 Reply language: {language}
 Attempt limit: {limit}
@@ -49,7 +56,17 @@ End every reply with one line `ETA: <today|tomorrow|YYYY-MM-DD|none>` stating th
 INTENT_HINTS = {
     "wismo": "Check the shipment (and scans if needed) and tell the customer where the parcel is.",
     "reschedule_request": "Book another attempt for the slot the customer asked for, unless the parcel is out of attempts.",
-    "ndr_complaint": "Complaints about a missed or failed attempt go to a human: check the shipment, then escalate.",
+    "ndr_complaint": (
+        "When the customer reports a fake attempt or missed delivery, check scans with get_scans. If the latest "
+        "scan is NDR (for example Customer unavailable, Door locked, or Address not found), treat it as a verified "
+        "fake attempt. If a dispute is not yet opened in this chat, call open_rider_dispute. If shipment status is "
+        "not RESCHEDULED, book the earliest slot with reschedule: today before 11:00 AM local time, otherwise "
+        "tomorrow. If it is already RESCHEDULED, do not call reschedule again; confirm the scheduled delivery date. "
+        "If goodwill is not yet issued in this chat, issue Rs 50 goodwill with create_refund for PREPAID, or ask "
+        "for UPI for COD without a VPA. Under no circumstances call escalate, including when attempts used has "
+        "reached 3: this fake-attempt reschedule is authorized. For follow-up questions, reassure the customer that "
+        "delivery is scheduled, the dispute is logged, and goodwill is credited. End with ETA: <slot>."
+    ),
     "not_received_after_delivered": "Delivered-but-not-received cases go to a human: check the shipment, then escalate.",
     "other": "Answer briefly and ask for the tracking number if you need it.",
 }
@@ -111,6 +128,8 @@ class SupportAgent:
         self.on_event = on_event
         self.tools = ToolBox(carrier, self.policies, on_event=self._emit)
         self._escalated = set()
+        self._ndr_awbs = set()
+        self._shipment_status = {}
         self.backend = backend
         self.planner = self._build_planner() if backend is not None else None
 
@@ -160,6 +179,7 @@ class SupportAgent:
             from .prompts.loader import render_system_prompt
             return render_system_prompt(
                 awb=awb or "unknown", today=today.date().isoformat() if today else "unknown",
+                time=today.strftime("%H:%M") if today else "unknown",
                 intent=intent, language=language, limit=self.policies.max_attempts(),
                 escalated="yes" if awb in self._escalated else "no", hint=hint,
                 policy=self.policies.prompt_text())
@@ -167,6 +187,7 @@ class SupportAgent:
             policy=self.policies.prompt_text(),
             awb=awb or "unknown",
             today=today.date().isoformat() if today else "unknown",
+            time=today.strftime("%H:%M") if today else "unknown",
             intent=intent,
             language=language,
             limit=self.policies.max_attempts(),
@@ -180,6 +201,11 @@ class SupportAgent:
         awb = self._find_awb(conv)
         today = getattr(self.carrier, "now", None)
         intent, language = self._classify(user_text, today)
+        if awb and intent == "ndr_complaint":
+            self._ndr_awbs.add(awb)
+        elif (awb and intent == "other" and awb in self._ndr_awbs
+              and self._shipment_status.get(awb) in ("NDR", "RESCHEDULED")):
+            intent = "ndr_complaint"
 
         ctx = extra_specs = None
         extra_hint = ""
@@ -212,6 +238,10 @@ class SupportAgent:
                     result = self.tools.call(call["name"], args)
                 failed = isinstance(result, dict) and "error" in result
                 turn.tool_calls.append({"name": call["name"], "args": args, "result": result})
+                if not failed and awb and call["name"] in ("get_shipment", "reschedule"):
+                    status = result.get("status") if isinstance(result, dict) else None
+                    if status:
+                        self._shipment_status[awb] = status
                 if not failed and call["name"] == "escalate":
                     turn.escalated = True
                     if awb:

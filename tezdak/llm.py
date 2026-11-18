@@ -119,6 +119,8 @@ _TEXT = {
                       "Is parcel ke liye main dobara attempt book nahi kar sakta."),
     "escalated": ("I am sorry about this. I have passed your case to our support team and they will contact you.",
                   "Is takleef ke liye maafi. Maine aapka case support team ko de diya hai, woh aapse sampark karenge."),
+    "complaint_resolved": ("I have filed a rider dispute, rescheduled your delivery for {slot}, and added Rs 50 goodwill credit.",
+                            "Maine rider dispute file kar diya hai, delivery {slot} ke liye reschedule kar di hai, aur Rs 50 goodwill credit add kar diya hai."),
     "already": ("Your case is already with our support team, they will contact you.",
                 "Aapka case pehle se support team ke paas hai, woh aapse sampark karenge."),
     "other": ("Happy to help. Please share your tracking number or tell me what you need with your parcel.",
@@ -185,6 +187,7 @@ class _MockPlanner:
         awb = _kv(system, "AWB")
         lang = _kv(system, "Reply language", "english")
         today = _kv(system, "Today")
+        current_time = _kv(system, "Current time")
         limit = int(_kv(system, "Attempt limit", "3"))
         escalated = _kv(system, "Already escalated", "no") == "yes"
         ship = done.get("get_shipment")
@@ -194,24 +197,54 @@ class _MockPlanner:
         if ship is not None and ship.get("error"):
             return self._say("error", lang)
         if intent in ("ndr_complaint", "not_received_after_delivered"):
-            return self._plan_complaint(awb, lang, done, ship, escalated, limit)
+            return self._plan_complaint(awb, lang, today, current_time, done, ship, escalated, limit, intent)
         if ship is None:
             return self._call("get_shipment", awb=awb)
         if intent == "wismo" and ship.get("status") == "DELIVERED" and _COMPLAINT.search(user_text):
-            return self._plan_complaint(awb, lang, done, ship, escalated, limit)
+            return self._plan_complaint(awb, lang, today, current_time, done, ship, escalated, limit,
+                                        "not_received_after_delivered")
         if intent == "reschedule_request":
             return self._plan_reschedule(awb, lang, user_text, today, done, ship, limit)
         return self._plan_wismo(awb, lang, done, ship)
 
-    def _plan_complaint(self, awb, lang, done, ship, escalated, limit):
+    def _plan_complaint(self, awb, lang, today, current_time, done, ship, escalated, limit, intent):
         if escalated:
             return self._say("already", lang)
         if ship is None:
             return self._call("get_shipment", awb=awb)
-        if "escalate" not in done:
-            kind = "hub_override" if int(ship.get("attempts_used", 0)) >= limit else "agent_review"
-            return self._call("escalate", awb=awb, reason="customer complaint about delivery", kind=kind)
-        return self._say("escalated", lang)
+        if intent != "ndr_complaint":
+            if "escalate" not in done:
+                return self._call("escalate", awb=awb, reason="customer complaint about delivery", kind="agent_review")
+            return self._say("escalated", lang)
+        if "get_scans" not in done:
+            return self._call("get_scans", awb=awb)
+
+        scans = done.get("get_scans")
+        latest = scans[-1] if isinstance(scans, list) and scans else {}
+        latest_status = str(latest.get("status", "")).upper()
+        latest_text = str(latest.get("status_text", "")).lower()
+        verified_ndr = latest_status == "NDR" or any(term in latest_text for term in (
+            "customer unavailable", "customer not available", "door locked", "address not found",
+            "customer unreachable",
+        ))
+        if not verified_ndr:
+            return self._say("status_ndr", lang)
+        try:
+            hour = int(current_time.split(":", 1)[0])
+        except (AttributeError, ValueError):
+            hour = 24
+        slot = "today" if hour < 11 else "tomorrow"
+        if ship.get("status") == "RESCHEDULED":
+            booked = str(ship.get("slot_booked") or ship.get("rescheduled_for") or slot)
+            return self._say("complaint_resolved", lang, eta=booked, slot=booked)
+        if "open_rider_dispute" not in done:
+            return self._call("open_rider_dispute", awb=awb, reason="verified fake delivery attempt")
+        if "reschedule" not in done:
+            return self._call("reschedule", awb=awb, slot=slot)
+        if "create_refund" not in done:
+            return self._call("create_refund", awb=awb, amount_inr=50, kind="goodwill")
+        booked = str(done["reschedule"].get("slot_booked") or slot)
+        return self._say("complaint_resolved", lang, eta=booked, slot=booked)
 
     def _plan_wismo(self, awb, lang, done, ship):
         status = ship.get("status")
@@ -239,6 +272,9 @@ class _MockPlanner:
     def _plan_reschedule(self, awb, lang, user_text, today, done, ship, limit):
         if ship.get("status") in ("DELIVERED", "RTO_INITIATED"):
             return self._say("closed_parcel", lang)
+        if ship.get("status") == "RESCHEDULED":
+            booked = str(ship.get("slot_booked") or ship.get("rescheduled_for") or "tomorrow")
+            return self._say("booked", lang, eta=booked, slot=booked)
         if int(ship.get("attempts_used", 0)) >= limit:
             if "escalate" not in done:
                 return self._call("escalate", awb=awb, reason="attempt limit reached, customer wants another attempt",

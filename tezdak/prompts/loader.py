@@ -77,11 +77,12 @@ def get_escalation(reason="default", version=None, language="english") -> str:
     return table.get(reason, table["default"])
 
 
-def render_system_prompt(awb, today, intent, language, limit, escalated, hint="", policy="", version=None) -> str:
+def render_system_prompt(awb, today, intent, language, limit, escalated, hint="", policy="", version=None,
+                         time="unknown") -> str:
     """Fill the placeholders. Versions without a {policy} slot simply ignore the argument."""
     template = get_system_prompt(version)
     style = get_style(version, language)
-    text = template.format(policy=policy, awb=awb, today=today, intent=intent,
+    text = template.format(policy=policy, awb=awb, today=today, time=time, intent=intent,
                            language=language, limit=limit, escalated=escalated, hint=hint)
     if style:
         text = text + "\n" + style
